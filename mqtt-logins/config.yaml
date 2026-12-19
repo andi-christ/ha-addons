@@ -1,0 +1,29 @@
+name: MQTT Logins
+version: "1.0.0"
+slug: mqtt_logins
+description: Issue a customer login on the Mosquitto broker and email it, after a person approves
+url: https://github.com/andi-christ/ha-addons/tree/main/mqtt-logins
+arch:
+  - amd64
+  - aarch64
+# Prebuilt by .github/workflows/build.yaml; the Supervisor pulls image:version.
+image: ghcr.io/andi-christ/mqtt-logins-{arch}
+init: false
+startup: application
+boot: auto
+# manager: read and write the Mosquitto add-on's logins, and restart it.
+hassio_api: true
+hassio_role: manager
+# Reached only through Home Assistant (Ingress), behind the Home Assistant login.
+ingress: true
+ingress_port: 8099
+panel_title: MQTT Logins
+panel_icon: mdi:account-key
+panel_admin: true
+options:
+  approvers: []
+  mail_url: ""
+schema:
+  approvers:
+    - str
+  mail_url: str?

@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MQTT Logins</title>
+<style>
+:root{color-scheme:light dark;--bg:#f5f6f7;--card:#fff;--text:#1b1f23;--dim:#5c666f;--line:#d9dee2;--go:#0b6b4f;--bad:#b3261e}
+@media(prefers-color-scheme:dark){:root{--bg:#15181b;--card:#1f2428;--text:#e8ebed;--dim:#9aa5ae;--line:#363d43;--go:#35a67f;--bad:#ff8a80}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 system-ui,sans-serif}
+main{max-width:680px;margin:0 auto;padding:20px 16px 48px}h1{font-size:1.35rem;margin:0 0 4px}h2{font-size:1rem;margin:28px 0 8px}
+.dim{color:var(--dim)}.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin:12px 0}
+.user{font:600 1.05rem ui-monospace,monospace;overflow-wrap:anywhere}dl{display:grid;grid-template-columns:auto 1fr;gap:2px 12px;margin:10px 0}
+dt{color:var(--dim)}dd{margin:0;overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;border-top:1px solid var(--line);margin:12px 0;padding-top:12px}
+button{font:inherit;min-height:44px;padding:0 18px;border-radius:8px;border:1px solid var(--line);background:transparent;color:inherit;cursor:pointer}
+button.go{background:var(--go);border-color:var(--go);color:#fff;font-weight:600}button:disabled{opacity:.5;cursor:default}
+button:focus-visible{outline:3px solid var(--go);outline-offset:2px}.row{display:flex;gap:10px;flex-wrap:wrap}.bad{color:var(--bad)}
+@media(prefers-color-scheme:dark){button.go{color:#08130f}}
+</style></head><body><main>
+<h1>MQTT Logins</h1><p class="dim" id="note" role="status">Loading</p>
+<section id="waiting"></section><h2>Recent</h2><section id="recent"></section>
+</main><script>
+const $=(t,c,s)=>{const e=document.createElement(t);if(c)e.className=c;if(s!=null)e.textContent=s;return e};
+const LABEL={working:'Working',done:'Done',failed:'Failed',email_failed:'Login made, email not confirmed',cancelled:'Cancelled'};
+let last='';
+async function act(id,what,btns){btns.forEach(b=>b.disabled=true);
+  try{const r=await fetch(`api/requests/${id}/${what}`,{method:'POST',headers:{'X-Requested-With':'mqtt-logins'}});
+    if(!r.ok)alert((await r.json()).error)}catch(e){alert('Could not reach the server')}
+  last='';load()}
+function waiting(r,s){const c=$('div','card');c.append($('div','user',r.username));
+  const d=$('dl');[['Email to',r.to],['Subject',r.subject],['Sent as',r.thread_id?'Reply in the existing thread':'New email'],['Why',r.reason]].forEach(([k,v])=>{if(v)d.append($('dt','',k),$('dd','',v))});c.append(d);
+  if(r.test)c.append($('p','','Test: the login is removed again at the end.'));
+  if(r.replace)c.append($('p','bad','This replaces the password if the login already exists.'));
+  c.append($('pre','',r.body.replace('{{USERNAME}}',r.username).replace('{{PASSWORD}}','[made when you approve]')));
+  const go=$('button','go','Approve and send'),no=$('button','','Cancel'),b=[go,no];
+  go.disabled=!(s.you_can_approve&&s.mail_ready);go.onclick=()=>act(r.id,'approve',b);no.onclick=()=>act(r.id,'cancel',b);
+  const row=$('div','row');row.append(go,no);c.append(row);return c}
+async function load(){let s;try{const r=await fetch('api/status');if(!r.ok)throw 0;s=await r.json()}catch(e){note.textContent='Could not reach the server. Trying again.';return}
+  const key=JSON.stringify(s);if(key===last)return;last=key;
+  const w=s.requests.filter(r=>r.status==='waiting');
+  note.textContent=!s.mail_ready?'Email is not set up yet, so nothing can be approved.':!s.you_can_approve?`Signed in as ${s.you.name||'unknown'}, who cannot approve.`:w.length?'Approving restarts the broker. Connected modules drop off for a moment and reconnect.':'Nothing is waiting.';
+  document.getElementById('waiting').replaceChildren(...w.map(r=>waiting(r,s)));
+  document.getElementById('recent').replaceChildren(...s.requests.filter(r=>r.status!=='waiting').slice(0,20).map(r=>{const c=$('div','card');c.append($('div','user',r.username),$('div',/failed/.test(r.status)?'bad':'',LABEL[r.status]||r.status));if(r.detail)c.append($('div','dim',r.detail));c.append($('div','dim',`${r.to}, ${new Date(r.updated*1000).toLocaleString()}`));return c}))}
+const note=document.getElementById('note');load();setInterval(load,3000);
+</script></body></html>
