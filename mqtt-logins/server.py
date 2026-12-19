@@ -19,6 +19,7 @@ import json
 import os
 import re
 import secrets
+import sys
 import threading
 import time
 import urllib.request
@@ -78,7 +79,46 @@ def update(rid: str, **changes) -> None:
         for r in rows:
             if r["id"] == rid:
                 r.update(changes, updated=int(time.time()))
+                log(f"{rid} {r['username']}: {r['status']}" + (f": {r['detail']}" if r["detail"] else ""))
         save(rows)
+
+
+def file_request(b) -> dict:
+    """Add a waiting request. Raises ValueError when it cannot be accepted."""
+    if not isinstance(b, dict):
+        raise ValueError("send a JSON object")
+    r = make_request(b)
+    with state_lock:
+        rows = load()
+        if any(x["username"] == r["username"] and x["status"] in ("waiting", "working") for x in rows):
+            raise ValueError("a request for that login is already waiting")
+        save(rows + [r])
+    log(f"{r['id']} {r['username']}: waiting for approval")
+    return r
+
+
+def cancel(rid: str) -> bool:
+    with state_lock:
+        if not any(x["id"] == rid and x["status"] == "waiting" for x in load()):
+            return False
+        update(rid, status="cancelled", detail="")
+    return True
+
+
+def read_stdin(stream=None) -> None:
+    """Requests from Home Assistant's app_stdin action. There is deliberately no way to approve here."""
+    for line in stream or sys.stdin:
+        if not line.strip():
+            continue
+        try:
+            b = json.loads(line)
+            if isinstance(b, dict) and "cancel" in b:
+                if not cancel(str(b["cancel"])):
+                    log("cancel ignored: that request is not waiting")
+            else:
+                file_request(b)
+        except ValueError as e:
+            log(f"request refused: {e}")
 
 
 def slug(text: str, keep: str = "a-z0-9") -> str:
@@ -359,17 +399,9 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(size)
         if self.path == "/api/requests":
             try:
-                b = json.loads(raw)
-                if not isinstance(b, dict):
-                    raise ValueError("send a JSON object")
-                r = make_request(b)
+                r = file_request(json.loads(raw))
             except ValueError as e:
                 return self.reply(400, {"error": str(e)})
-            with state_lock:
-                rows = load()
-                if any(x["username"] == r["username"] and x["status"] in ("waiting", "working") for x in rows):
-                    return self.reply(409, {"error": "a request for that login is already waiting"})
-                save(rows + [r])
             return self.reply(201, {"id": r["id"], "username": r["username"], "status": "waiting"})
         m = re.fullmatch(r"/api/requests/([0-9a-f]{12})/(approve|cancel)", self.path)
         if not m:
@@ -382,7 +414,7 @@ class Handler(BaseHTTPRequestHandler):
             if not r or r["status"] != "waiting":
                 return self.reply(409, {"error": "this request is no longer waiting"})
             if action == "cancel":
-                update(rid, status="cancelled", detail="")
+                cancel(rid)
                 return self.reply(200, {"status": "cancelled"})
             update(rid, status="working", detail="Starting", approved_by=self.user()["name"])
         threading.Thread(target=issue, args=(r,), daemon=False).start()
@@ -399,6 +431,8 @@ def main() -> None:
                 r.update(status="failed", detail="Interrupted by a restart. Check the Mosquitto logins and Sent in Gmail.")
         save(rows)
     log(f"ready on {PORT}; approvers set: {len(options().get('approvers') or [])}; mail set: {bool(options().get('mail_url'))}")
+    log(f"mail public key: {public_modulus()}")
+    threading.Thread(target=read_stdin, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
 
 

@@ -119,7 +119,7 @@ def test_only_the_approver_can_approve(app):
 
 def test_cannot_run_twice_or_duplicate(app):
     rid = app.call("/api/requests", REQ)[1]["id"]
-    assert app.call("/api/requests", REQ)[0] == 409
+    assert app.call("/api/requests", REQ)[0] == 400
     assert app.call(f"/api/requests/{rid}/cancel", {})[0] == 200
     assert app.call(f"/api/requests/{rid}/approve", {}, ME)[0] == 409
 
@@ -145,6 +145,18 @@ def test_test_request_cleans_up(app):
 
 @pytest.mark.parametrize("bad", [{"to": "a@b.c, d@e.f"}, {"body": "x"}, {"subject": "a\nb"}, {"mac": "zz"}, {"name": ""}, {"body": REQ["body"] + "{{PASSWORD}}"}])
 def test_bad_requests(app, bad): assert app.call("/api/requests", {**REQ, **bad})[0] == 400
+
+
+def test_stdin_files_and_cancels_but_never_approves(app):
+    out = io.StringIO()
+    def say(*rows):
+        with contextlib.redirect_stdout(out): app.mod.read_stdin(io.StringIO("\n".join(x if isinstance(x, str) else json.dumps(x) for x in rows) + "\n"))
+    say(REQ, "junk", [], {**REQ, "approve": True, "status": "done", "name": "other"})
+    rows = app.call("/api/status")[1]["requests"]
+    assert [r["status"] for r in rows] == ["waiting", "waiting"] and app.restarts == 0
+    say({"approve": rows[0]["id"]}, {"cancel": rows[0]["id"]}, {"cancel": "nope"})
+    assert [r["status"] for r in app.call("/api/status")[1]["requests"]] == ["cancelled", "waiting"] and app.restarts == 0
+    assert "waiting for approval" in out.getvalue() and out.getvalue().count("refused") == 3
 
 
 NODE = r"""
