@@ -8,6 +8,7 @@ on:
     branches: [main]
     paths:
       - "mqtt-mcp/**"
+      - "mqtt-logins/**"
       - ".github/workflows/build.yaml"
   workflow_dispatch:
 
@@ -20,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        addon: [mqtt-mcp]
+        addon: [mqtt-mcp, mqtt-logins]
         arch: [amd64, aarch64]
     steps:
       - uses: actions/checkout@v4
