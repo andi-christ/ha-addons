@@ -3,8 +3,9 @@ MQTT Logins: issues a customer login on the Mosquitto add-on and emails it.
 
 An assistant (or anyone signed in to Home Assistant) files a REQUEST: who the
 login is for and the email to send, with {{USERNAME}} and {{PASSWORD}} where
-the details go. Nothing happens until an approver presses Approve on the page.
-Then this server makes the password, adds the login, restarts the broker,
+the details go. Nothing happens until an approver presses Approve on the page,
+or, when the auto_approve option is on, the mail script finds that the order
+number, email address and module MAC all match one Shopify order. Then this server makes the password, adds the login, restarts the broker,
 checks the login works, and has the mail script send the email.
 
 The password exists only in this process's memory and in the customer's email.
@@ -45,6 +46,8 @@ PAGE = Path(__file__).with_name("page.html")
 ALPHABET = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 EMAIL = re.compile(r"^[^@\s<>,;\"]+@[^@\s<>,;\"]+\.[^@\s<>,;\"]+$")
 ITERATIONS = 100000
+AUTO = "Automatic order check"
+AUTO_PER_DAY = 5   # each login restarts the broker; any more wait for a person
 
 state_lock = threading.RLock()   # requests file
 broker_lock = threading.Lock()   # one broker change at a time
@@ -94,7 +97,50 @@ def file_request(b) -> dict:
             raise ValueError("a request for that login is already waiting")
         save(rows + [r])
     log(f"{r['id']} {r['username']}: waiting for approval")
+    if options().get("auto_approve") is True:
+        threading.Thread(target=auto_approve, args=(r,), daemon=True).start()
     return r
+
+
+def start(rid: str, approved_by: str) -> dict | None:
+    """Claim a waiting request and issue it. None if it is no longer waiting."""
+    with state_lock:
+        r = next((x for x in load() if x["id"] == rid and x["status"] == "waiting"), None)
+        if not r:
+            return None
+        update(rid, status="working", detail="Starting", approved_by=approved_by, approved_at=int(time.time()))
+    threading.Thread(target=issue, args=(r,), daemon=False).start()
+    return r
+
+
+def auto_approve(r: dict) -> None:
+    """Issue without a person only on a full match. Anything else, errors included, stays waiting."""
+    try:
+        why = auto_refusal(r)
+    except Exception as e:
+        why = f"the order could not be checked ({type(e).__name__})"
+    with state_lock:
+        now = time.time()
+        if not why and sum(x.get("approved_by") == AUTO and now - x.get("approved_at", 0) < 86400 for x in load()) >= AUTO_PER_DAY:
+            why = f"{AUTO_PER_DAY} logins were already approved automatically in the last day"
+        if not why:
+            start(r["id"], AUTO)
+        elif any(x["id"] == r["id"] and x["status"] == "waiting" for x in load()):
+            update(r["id"], detail=f"Needs a person: {why}")
+
+
+def auto_refusal(r: dict) -> str:
+    """Why this request needs a person, or an empty string."""
+    if r["test"]:
+        return "it is a test"
+    if r["replace"]:
+        return "it replaces a password"
+    if not r["order"].isdigit() or not r["mac"]:
+        return "it has no order number or MAC"
+    out = call_script({"check": {"order": r["order"], "to": r["to"], "mac": r["mac"]}})
+    if out.get("match") is True:
+        return ""
+    return str(out.get("why") or "the order did not match")[:200]
 
 
 def cancel(rid: str) -> bool:
@@ -106,7 +152,9 @@ def cancel(rid: str) -> bool:
 
 
 def read_stdin(stream=None) -> None:
-    """Requests from Home Assistant's app_stdin action. There is deliberately no way to approve here."""
+    """Requests from Home Assistant's app_stdin action. There is deliberately no way to approve here.
+
+    With auto_approve on, a request is still only issued if Shopify agrees with it."""
     for line in stream or sys.stdin:
         if not line.strip():
             continue
@@ -158,6 +206,8 @@ def make_request(b: dict) -> dict:
         "status": "waiting",
         "detail": "",
         "username": username,
+        "order": order,
+        "mac": mac[-4:],
         "to": to,
         "subject": subject,
         "body": body,
@@ -250,19 +300,26 @@ def public_modulus() -> str:
     return format(signing_key().public_key().public_numbers().n, "x")
 
 
-def send_mail(url: str, r: dict, password: str) -> None:
-    payload = base64.b64encode(
-        json.dumps(
-            {
-                "id": secrets.token_hex(12),
-                "at": int(time.time()),
-                "to": r["to"],
-                "subject": r["subject"],
-                "thread_id": r["thread_id"],
-                "body": r["body"].replace("{{USERNAME}}", r["username"]).replace("{{PASSWORD}}", password),
-            }
-        ).encode()
-    )
+def send_mail(r: dict, password: str) -> None:
+    call_script({
+        "to": r["to"],
+        "subject": r["subject"],
+        "thread_id": r["thread_id"],
+        "body": r["body"].replace("{{USERNAME}}", r["username"]).replace("{{PASSWORD}}", password),
+    })
+
+
+def script_url() -> str:
+    url = str(options().get("mail_url") or "")
+    if not url.startswith(MAIL_PREFIX):
+        raise RuntimeError("mail_url is not set")
+    return url
+
+
+def call_script(message: dict) -> dict:
+    """Send one signed message to the mail script and return its answer."""
+    url = script_url()
+    payload = base64.b64encode(json.dumps({"id": secrets.token_hex(12), "at": int(time.time()), **message}).encode())
     sig = signing_key().sign(payload, padding.PKCS1v15(), hashes.SHA256())
     req = urllib.request.Request(
         url,
@@ -277,6 +334,7 @@ def send_mail(url: str, r: dict, password: str) -> None:
         raise RuntimeError("the mail script did not answer properly; it may need authorising") from None
     if not out.get("ok"):
         raise RuntimeError(str(out.get("error") or "the mail script refused"))
+    return out
 
 
 # ---------------------------------------------------------------- issue
@@ -287,9 +345,7 @@ def issue(r: dict) -> None:
     rid, user = r["id"], r["username"]
     with broker_lock:
         try:
-            url = str(options().get("mail_url") or "")
-            if not url.startswith(MAIL_PREFIX):
-                raise RuntimeError("mail_url is not set")
+            script_url()
             info = broker_info()
             opts, before = info["options"], list(info["options"].get("logins") or [])
             host = info.get("ip_address") or info.get("hostname")
@@ -314,7 +370,7 @@ def issue(r: dict) -> None:
         sent = ""
         try:
             update(rid, detail="Login works. Sending the email")
-            send_mail(url, r, password)
+            send_mail(r, password)
         except Exception as e:
             log(f"{user}: email step failed: {type(e).__name__}")
             # A timeout can mean the email went out, so the login is left alone.
@@ -409,15 +465,10 @@ class Handler(BaseHTTPRequestHandler):
         rid, action = m.groups()
         if action == "approve" and not self.may_approve():
             return self.reply(403, {"error": "only an approver can do this"})
-        with state_lock:
-            r = next((x for x in load() if x["id"] == rid), None)
-            if not r or r["status"] != "waiting":
-                return self.reply(409, {"error": "this request is no longer waiting"})
-            if action == "cancel":
-                cancel(rid)
-                return self.reply(200, {"status": "cancelled"})
-            update(rid, status="working", detail="Starting", approved_by=self.user()["name"])
-        threading.Thread(target=issue, args=(r,), daemon=False).start()
+        if not (cancel(rid) if action == "cancel" else start(rid, self.user()["name"])):
+            return self.reply(409, {"error": "this request is no longer waiting"})
+        if action == "cancel":
+            return self.reply(200, {"status": "cancelled"})
         self.reply(202, {"status": "working"})
 
 
@@ -430,7 +481,7 @@ def main() -> None:
             if r["status"] == "working":
                 r.update(status="failed", detail="Interrupted by a restart. Check the Mosquitto logins and Sent in Gmail.")
         save(rows)
-    log(f"ready on {PORT}; approvers set: {len(options().get('approvers') or [])}; mail set: {bool(options().get('mail_url'))}")
+    log(f"ready on {PORT}; approvers set: {len(options().get('approvers') or [])}; mail set: {bool(options().get('mail_url'))}; auto approve: {options().get('auto_approve') is True}")
     log(f"mail public key: {public_modulus()}")
     threading.Thread(target=read_stdin, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
