@@ -1,7 +1,7 @@
 name: MQTT Logins
-version: "1.1.0"
+version: "1.2.0"
 slug: mqtt_logins
-description: Issue a customer login on the Mosquitto broker and email it, after a person approves
+description: Issue a customer login on the Mosquitto broker and email it, after a person approves or the order matches
 url: https://github.com/andi-christ/ha-addons/tree/main/mqtt-logins
 arch:
   - amd64
@@ -9,7 +9,7 @@ arch:
 # Prebuilt by .github/workflows/build.yaml; the Supervisor pulls image:version.
 image: ghcr.io/andi-christ/mqtt-logins-{arch}
 init: false
-# Requests are filed here (hassio.app_stdin). Approval is only on the page.
+# Requests are filed here (hassio.app_stdin). Nothing sent here can approve.
 stdin: true
 startup: application
 boot: auto
@@ -25,7 +25,9 @@ panel_admin: true
 options:
   approvers: []
   mail_url: ""
+  auto_approve: false
 schema:
   approvers:
     - str
   mail_url: str?
+  auto_approve: bool?

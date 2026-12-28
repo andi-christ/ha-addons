@@ -23,6 +23,7 @@ class World:
     def __init__(self):
         self.options = {"logins": [{"username": "old", "password": "keepme"}], "certfile": "x", "customize": {"active": False}}
         self.restarts, self.mail, self.broker_ok, self.mail_mode = 0, [], True, "ok"
+        self.checks, self.answer = [], {"ok": True, "match": True}
 
 
 def check(stored, given):
@@ -66,7 +67,11 @@ def app(tmp_path, monkeypatch):
         def do_POST(self):
             b = self.rfile.read(int(self.headers.get("Content-Length") or 0))
             if self.path == "/mail":
-                w.mail.append(json.loads(b))
+                m = json.loads(b)
+                if "check" in json.loads(base64.b64decode(m["payload"])):
+                    w.checks.append(m)
+                    return self.out(json.dumps(w.answer).encode())
+                w.mail.append(m)
                 return self.out(b"<html>" if w.mail_mode == "html" else json.dumps({"ok": w.mail_mode == "ok", "error": "nope"}).encode())
             if self.path.endswith("/options"): w.options = json.loads(b)["options"]
             if self.path.endswith("/restart"): w.restarts += 1
@@ -159,6 +164,53 @@ def test_stdin_files_and_cancels_but_never_approves(app):
     assert "waiting for approval" in out.getvalue() and out.getvalue().count("refused") == 3
 
 
+def auto(w, on=True):
+    f = w.dir / "options.json"; f.write_text(json.dumps({**json.loads(f.read_text()), "auto_approve": on}))
+
+
+def settle(w, rid):
+    for _ in range(200):
+        r = next(x for x in w.call("/api/status")[1]["requests"] if x["id"] == rid)
+        if r["status"] not in ("waiting", "working") or r["detail"].startswith("Needs a person"): return r
+        time.sleep(.05)
+    raise AssertionError(r)
+
+
+def ask(w, **extra): return settle(w, w.call("/api/requests", {**REQ, **extra})[1]["id"])
+
+
+def test_auto_is_off_unless_switched_on(app):
+    for value in (False, "true", None):
+        auto(app, value); app.call("/api/requests", {**REQ, "name": f"n{value}"})
+    time.sleep(.3)
+    assert not app.checks and app.restarts == 0 and {r["status"] for r in app.call("/api/status")[1]["requests"]} == {"waiting"}
+
+
+def test_auto_issues_on_a_match_from_stdin(app):
+    auto(app); app.mod.read_stdin(io.StringIO(json.dumps(REQ) + "\n"))
+    r = settle(app, app.call("/api/status")[1]["requests"][0]["id"])
+    assert r["status"] == "done" and r["approved_by"] == app.mod.AUTO and len(app.mail) == 1
+    assert json.loads(base64.b64decode(app.checks[0]["payload"]))["check"] == {"order": "0001", "to": "a@example.com", "mac": "bd00"}
+
+
+@pytest.mark.parametrize("answer", [{"ok": True, "match": False, "why": "nope"}, {"ok": True, "match": "yes"}, {"ok": True}, {"ok": False, "error": "x"}, []])
+def test_auto_waits_unless_it_matches(app, answer):
+    auto(app); app.answer = answer; r = ask(app)
+    assert r["status"] == "waiting" and app.restarts == 0 and not app.mail
+    assert app.call(f"/api/requests/{r['id']}/approve", {}, ME)[0] == 202
+
+
+@pytest.mark.parametrize("extra", [{"replace": True}, {"test": True}, {"mac": ""}, {"order": ""}, {"order": "12a"}])
+def test_auto_never_covers_these(app, extra):
+    auto(app); assert ask(app, **extra)["status"] == "waiting" and not app.checks and app.restarts == 0
+
+
+def test_auto_daily_limit(app):
+    auto(app); app.mod.AUTO_PER_DAY = 1
+    assert ask(app)["status"] == "done"
+    r = ask(app, name="second"); assert r["status"] == "waiting" and "last day" in r["detail"]
+
+
 NODE = r"""
 const fs=require('fs'),c=require('crypto');const [,,src,mail,mod]=process.argv;let sent=[],seen={};
 global.Utilities={DigestAlgorithm:{},Charset:{},computeDigest:(a,s)=>[...c.createHash('sha256').update(s).digest()].map(x=>x>127?x-256:x),base64Decode:s=>Buffer.from(s,'base64'),newBlob:b=>({getDataAsString:()=>b.toString('utf8')})};
@@ -178,3 +230,25 @@ def test_mail_script_accepts_only_our_signature(app):
     out = json.loads(subprocess.run(["node", str(js), str(HERE / "apps-script/Code.gs"), str(f), app.mod.public_modulus()], capture_output=True, text=True, check=True).stdout)
     assert out[:4] == ["bad signature", "bad signature", {"ok": True}, "already sent"]
     assert len(out[4]) == 1 and out[4][0][:2] == ["customer", "andrew@faikin.au"] and "&lt;b&gt;" in out[4][0][2]
+
+
+ORDER = {"name": "FKN-0001", "email": "A@example.com", "cancelledAt": None, "metafield": {"value": '["E8:3D:C1:E9:BD:00"]'}}
+CHECK = r"""
+const fs=require('fs');const [,,src,orders,asks]=process.argv;
+const props={SHOPIFY_SHOP:'s',SHOPIFY_CLIENT_ID:'i',SHOPIFY_CLIENT_SECRET:'x'};
+global.PropertiesService={getScriptProperties:()=>({getProperty:k=>props[k]})};global.CacheService={getScriptCache:()=>({get:()=>null,put:()=>{}})};
+global.UrlFetchApp={fetch:u=>({getResponseCode:()=>200,getContentText:()=>JSON.stringify(/oauth/.test(u)?{access_token:'t'}:{data:{orders:{nodes:JSON.parse(orders)}}})})};
+const f=new Function(fs.readFileSync(src,'utf8')+';return checkOrder_')();console.log(JSON.stringify(JSON.parse(asks).map(f)));
+"""
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_mail_script_order_check():
+    good = {"order": "0001", "to": "a@example.com", "mac": "bd00"}
+
+    def run(orders, *asks):
+        return [x["match"] for x in json.loads(subprocess.run(["node", "-e", CHECK, "x", str(HERE / "apps-script/Code.gs"), json.dumps(orders), json.dumps(asks)], capture_output=True, text=True, check=True).stdout)]
+    assert run([ORDER], good, {**good, "to": "b@example.com"}, {**good, "mac": "bd01"}, {**good, "order": "1 OR x"}, {**good, "to": ""}) == [True, False, False, False, False]
+    for change in ({"cancelledAt": "2026-01-01"}, {"email": None}, {"metafield": None}, {"metafield": {"value": "[]"}}, {"name": "FKN-00011"}):
+        assert run([{**ORDER, **change}], good) == [False]
+    assert run([], good) == [False] and run([ORDER, ORDER], good) == [False]

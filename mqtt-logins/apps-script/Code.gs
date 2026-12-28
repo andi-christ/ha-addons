@@ -1,12 +1,16 @@
 /**
- * Sends the email for the MQTT Logins add-on, from andrew@faikin.au.
- * Only messages signed by the add-on's private key are sent. MODULUS is its PUBLIC key, so
+ * Sends the email for the MQTT Logins add-on, from andrew@faikin.au, and checks a request against its
+ * Shopify order for automatic approval (script properties SHOPIFY_SHOP, SHOPIFY_CLIENT_ID, SHOPIFY_CLIENT_SECRET).
+ * Only messages signed by the add-on's private key are accepted. MODULUS is its PUBLIC key, so
  * nothing in this file is secret. Run authorise() once in the editor after creating the project.
  */
 const MODULUS = '__MODULUS__';
 const FROM = 'andrew@faikin.au';
 
-function authorise() { Logger.log(GmailApp.getAliases().indexOf(FROM) >= 0 ? 'Ready' : FROM + ' is not a send-as address'); }
+function authorise() {
+  Logger.log(GmailApp.getAliases().indexOf(FROM) >= 0 ? 'Email ready' : FROM + ' is not a send-as address');
+  Logger.log('Shopify ready: ' + shopify_('{ shop { name } }', {}).shop.name);
+}
 
 function doGet() { return ContentService.createTextOutput('MQTT login mailer'); }
 
@@ -26,6 +30,7 @@ function handle_(b) {
   const cache = CacheService.getScriptCache();
   if (cache.get(m.id)) throw new Error('already sent');
   cache.put(m.id, '1', 1200);
+  if (m.check) return checkOrder_(m.check);
 
   const opts = { from: FROM, name: 'Andrew', htmlBody: html_(m.body) };
   const target = m.thread_id ? replyTarget_(m.thread_id, m.to) : null;
@@ -41,6 +46,44 @@ function replyTarget_(id, to) {
   if (!thread) return null;
   const addr = s => (String(s).match(/<([^>]+)>/) || [, s])[1].trim().toLowerCase();
   return thread.getMessages().filter(x => !x.isDraft() && addr(x.getReplyTo() || x.getFrom()) === to.toLowerCase()).pop() || null;
+}
+
+/** Does this order number, email address and MAC (last four) belong to one live order? Never returns order data. */
+function checkOrder_(c) {
+  const no = why => ({ ok: true, match: false, why: why });
+  if (!/^\d{1,10}$/.test(c.order) || !/^[0-9a-f]{4}$/.test(c.mac) || !c.to) return no('the request is incomplete');
+  const name = 'FKN-' + c.order;
+  const found = shopify_('query($q: String!) { orders(first: 10, query: $q) { nodes { name email cancelledAt metafield(namespace: "custom", key: "module_macs") { value } } } }',
+    { q: 'name:' + name }).orders.nodes.filter(o => o.name === name);
+  if (found.length !== 1) return no('the order was not found');
+  const o = found[0];
+  if (o.cancelledAt) return no('the order is cancelled');
+  if (!o.email || o.email.trim().toLowerCase() !== String(c.to).trim().toLowerCase()) return no('the email address is not the one on the order');
+  const macs = JSON.parse(o.metafield && o.metafield.value || '[]').map(x => String(x).toLowerCase().replace(/[^0-9a-f]/g, ''));
+  if (!macs.length) return no('the order has no module MACs recorded');
+  if (!macs.some(x => x.length === 12 && x.slice(-4) === c.mac)) return no('the MAC is not one packed for the order');
+  return { ok: true, match: true };
+}
+
+function shopify_(query, variables) {
+  const p = PropertiesService.getScriptProperties(), cache = CacheService.getScriptCache();
+  const shop = p.getProperty('SHOPIFY_SHOP'), id = p.getProperty('SHOPIFY_CLIENT_ID'), secret = p.getProperty('SHOPIFY_CLIENT_SECRET');
+  if (!shop || !id || !secret) throw new Error('Shopify is not set up');
+  const base = 'https://' + shop + '.myshopify.com/admin/';
+  let tok = cache.get('shopifyToken');
+  if (!tok) {
+    const r = UrlFetchApp.fetch(base + 'oauth/access_token', { method: 'post', muteHttpExceptions: true,
+      payload: { grant_type: 'client_credentials', client_id: id, client_secret: secret } });
+    if (r.getResponseCode() !== 200) throw new Error('Shopify sign-in failed');
+    const j = JSON.parse(r.getContentText());
+    tok = j.access_token;
+    cache.put('shopifyToken', tok, Math.max(60, Math.min(21600, (Number(j.expires_in) || 3600) - 300)));
+  }
+  const r = UrlFetchApp.fetch(base + 'api/2026-04/graphql.json', { method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+    headers: { 'X-Shopify-Access-Token': tok }, payload: JSON.stringify({ query: query, variables: variables }) });
+  const j = r.getResponseCode() === 200 ? JSON.parse(r.getContentText()) : {};
+  if (!j.data || j.errors) throw new Error('Shopify did not answer');
+  return j.data;
 }
 
 function html_(t) {

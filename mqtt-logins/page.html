@@ -25,7 +25,7 @@ async function act(id,what,btns){btns.forEach(b=>b.disabled=true);
     if(!r.ok)alert((await r.json()).error)}catch(e){alert('Could not reach the server')}
   last='';load()}
 function waiting(r,s){const c=$('div','card');c.append($('div','user',r.username));
-  const d=$('dl');[['Email to',r.to],['Subject',r.subject],['Sent as',r.thread_id?'Reply in the existing thread':'New email'],['Why',r.reason]].forEach(([k,v])=>{if(v)d.append($('dt','',k),$('dd','',v))});c.append(d);
+  const d=$('dl');[['Email to',r.to],['Subject',r.subject],['Sent as',r.thread_id?'Reply in the existing thread':'New email'],['Why',r.reason],['Status',r.detail]].forEach(([k,v])=>{if(v)d.append($('dt','',k),$('dd','',v))});c.append(d);
   if(r.test)c.append($('p','','Test: the login is removed again at the end.'));
   if(r.replace)c.append($('p','bad','This replaces the password if the login already exists.'));
   c.append($('pre','',r.body.replace('{{USERNAME}}',r.username).replace('{{PASSWORD}}','[made when you approve]')));
@@ -37,6 +37,6 @@ async function load(){let s;try{const r=await fetch('api/status');if(!r.ok)throw
   const w=s.requests.filter(r=>r.status==='waiting');
   note.textContent=!s.mail_ready?'Email is not set up yet, so nothing can be approved.':!s.you_can_approve?`Signed in as ${s.you.name||'unknown'}, who cannot approve.`:w.length?'Approving restarts the broker. Connected modules drop off for a moment and reconnect.':'Nothing is waiting.';
   document.getElementById('waiting').replaceChildren(...w.map(r=>waiting(r,s)));
-  document.getElementById('recent').replaceChildren(...s.requests.filter(r=>r.status!=='waiting').slice(0,20).map(r=>{const c=$('div','card');c.append($('div','user',r.username),$('div',/failed/.test(r.status)?'bad':'',LABEL[r.status]||r.status));if(r.detail)c.append($('div','dim',r.detail));c.append($('div','dim',`${r.to}, ${new Date(r.updated*1000).toLocaleString()}`));return c}))}
+  document.getElementById('recent').replaceChildren(...s.requests.filter(r=>r.status!=='waiting').slice(0,20).map(r=>{const c=$('div','card');c.append($('div','user',r.username),$('div',/failed/.test(r.status)?'bad':'',LABEL[r.status]||r.status));if(r.detail)c.append($('div','dim',r.detail));c.append($('div','dim',`${r.to}, ${r.approved_by?'approved by '+r.approved_by+', ':''}${new Date(r.updated*1000).toLocaleString()}`));return c}))}
 const note=document.getElementById('note');load();setInterval(load,3000);
 </script></body></html>
